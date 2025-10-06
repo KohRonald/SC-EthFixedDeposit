@@ -10,7 +10,7 @@ clean :; forge clean
 
 test :; forge test -vvvv
 
-test-sepolia :; forge test --fork-url $(SEPOLIA_RPC_URL)
+test-sepolia :; forge test --fork-url $(SEPOLIA_RPC_URL) -vvvv
 
 coverage :; forge coverage
 

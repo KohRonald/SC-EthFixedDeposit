@@ -1,32 +1,39 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import {AutomationCompatibleInterface} from "@chainlink/automation/AutomationCompatible.sol";
+
 /// @title EthFixedDeposit Contract
 /// @author Ronald Koh
 /// @notice Locks user ETH deposit (one time deposit), and payout ETH + interest after a predefined period
-/// @dev Implements Chainlink VRFv2.5
+/// @dev Implements Chainlink AutomationCompatibleInterface
 /// For simplicity, ETH interest is preloaded on deployment
 /// Payout is automatically triggered with chainlink's automation
 
-contract EthFixedDeposit {
+contract EthFixedDeposit is AutomationCompatibleInterface {
     /* Errors */
     error EthFixedDeposit__OnlyFixedDepositUserCanCallThisFunction();
     error EthFixedDeposit__FixedDepositBalanceIsEmpty();
     error EthFixedDeposit__FixedDepositContractIsOngoing();
     error EthFixedDeposit__NotEnoughEthForFixedDeposit();
+    error EthFixedDeposit__UpkeepNotNeeded(
+        uint256 balance,
+        uint256 fixedDepositState
+    );
     error EthFixedDeposit__PayoutFailed();
 
     /* Type Declarations */
     enum FixedDepositState {
         OPEN,
-        CLOSED
+        CLOSED,
+        PAYING_OUT
     }
 
     /* State Variables */
-    uint256 private constant MINIMUM_DEPOSIT = 0.1 ether;
     uint256 private constant INTEREST = 0.1 ether;
     address private s_fixedDepositUser;
     uint256 private s_lastTimestamp;
+    uint256 private immutable I_MINIMUM_DEPOSIT;
     uint256 private immutable I_TERM_PERIOD;
     FixedDepositState private s_FixedDepositState;
 
@@ -35,11 +42,13 @@ contract EthFixedDeposit {
         address indexed userAddress,
         uint256 indexed depositValue
     );
+    event FixedDepositPayingOutInProgress();
     event FixedDepositEnded(uint256 indexed totalPayoutValue);
 
     //payable to send ETH on deployment
-    constructor(uint256 termPeriod, address vrfCoordinator) payable {
+    constructor(uint256 minimumDeposit, uint256 termPeriod) payable {
         I_TERM_PERIOD = termPeriod;
+        I_MINIMUM_DEPOSIT = minimumDeposit;
     }
 
     modifier onlyOwner() {
@@ -53,7 +62,7 @@ contract EthFixedDeposit {
     function depositEth() public payable {
         if (s_FixedDepositState == FixedDepositState.CLOSED)
             revert EthFixedDeposit__FixedDepositContractIsOngoing();
-        if (msg.value <= MINIMUM_DEPOSIT)
+        if (msg.value < I_MINIMUM_DEPOSIT)
             revert EthFixedDeposit__NotEnoughEthForFixedDeposit();
 
         s_fixedDepositUser = address(msg.sender);
@@ -62,28 +71,50 @@ contract EthFixedDeposit {
         emit FixedDepositStarted(address(msg.sender), msg.value);
     }
 
-    function withdrawEth() public payable onlyOwner {
+    function _executePayout() internal {
         if (address(this).balance == 0)
             revert EthFixedDeposit__FixedDepositBalanceIsEmpty();
 
-        uint256 fixedDepositValuePlusInterest = address(this).balance;
+        address payoutAddress = s_fixedDepositUser;
+        uint256 totalPayout = address(this).balance;
 
         s_fixedDepositUser = address(0);
         s_FixedDepositState = FixedDepositState.OPEN;
 
-        emit FixedDepositEnded(fixedDepositValuePlusInterest);
+        emit FixedDepositEnded(totalPayout);
 
-        (bool success, ) = payable(s_fixedDepositUser).call{
-            value: fixedDepositValuePlusInterest
-        }("");
+        (bool success, ) = payable(payoutAddress).call{value: totalPayout}("");
         if (!success) revert EthFixedDeposit__PayoutFailed();
     }
 
+    //For owner override, ignores term duration
+    function withdrawEth() public onlyOwner {
+        _executePayout();
+    }
+
+    //Chainlink calls this function periodically to check if conditions layed out in the contract are met
     function checkUpkeep(
         bytes memory
     ) public view returns (bool upkeepNeeded, bytes memory) {
-        bool fixedDepositTermCompleted = s_lastTimestamp - block.timestamp >=
-            I_TERM_PERIOD;
+        bool fixedDepositTermCompleted = block.timestamp - s_lastTimestamp >=
+            I_TERM_PERIOD &&
+            address(this).balance > 0;
+        return (fixedDepositTermCompleted, "0x0");
+    }
+
+    //Chainlink executes this when checkUpkeep returns true
+    function performUpkeep(bytes calldata) external {
+        (bool upkeepNeeded, ) = checkUpkeep("");
+        if (!upkeepNeeded) {
+            revert EthFixedDeposit__UpkeepNotNeeded(
+                address(this).balance,
+                uint256(s_FixedDepositState)
+            );
+        }
+        s_FixedDepositState = FixedDepositState.PAYING_OUT;
+        emit FixedDepositPayingOutInProgress();
+
+        _executePayout();
     }
 
     /* Getters */
